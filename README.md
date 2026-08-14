@@ -1,14 +1,19 @@
 # Kali2Mac
 
-All Kali Linux tool into Mac OS
+A curated Kali-style security toolkit for native macOS.
 
-Native macOS installer and updater for the command-line tools, wordlists and
-compiled utilities. It supports both Apple Silicon and Intel Macs.
+Kali2Mac installs and maintains a practical selection of command-line tools,
+wordlists and compiled utilities commonly used in Kali Linux workflows. It is
+not a complete Kali Linux port or a replacement for a Kali virtual machine.
+
+The installer is designed for both Apple Silicon and Intel Macs. This release
+has been validated on macOS 26 on Apple Silicon; the Intel path is implemented
+but still needs a clean-system test.
 
 The default toolkit root is `$HOME/Security`, but it can be changed at install
 time. User-facing commands are exposed through `$HOME/.local/bin` by default.
 
-Ligolo-ng is included as the tunnelling tool.
+Ligolo-ng is included as the managed tunnelling tool.
 
 > Use these tools only on systems and networks for which you have explicit
 > authorization.
@@ -47,10 +52,13 @@ starting the full installation.
 
 ## 2. Quick installation
 
-From the directory containing the three project files, run:
+Clone the repository and run the installer:
 
 ```bash
+git clone https://github.com/h3st4k3r/Kali2Mac.git
+cd Kali2Mac
 chmod +x install.sh update-all.sh
+./install.sh --check
 ./install.sh
 exec zsh -l
 ```
@@ -65,7 +73,7 @@ The default layout is:
 $HOME/Security/                    Toolkit data and source root
 $HOME/.local/bin/                  User-facing commands
 $HOME/.local/share/pipx/           Isolated Python applications
-$HOME/.config/cpts-macos-toolkit/  Persistent installer configuration
+$HOME/.config/kali2mac/             Persistent installer configuration
 ```
 
 ### Custom installation directory
@@ -85,8 +93,9 @@ The executable directory can be customized independently:
 ```
 
 The selected values are saved in
-`$HOME/.config/cpts-macos-toolkit/config.env`. The updater reads this file, so
-the paths do not have to be entered again.
+`$HOME/.config/kali2mac/config.env` by default. If `XDG_CONFIG_HOME` is set,
+its value is used instead of `$HOME/.config`. The updater reads the same file,
+so the paths do not have to be entered again.
 
 ### Installer options
 
@@ -228,7 +237,7 @@ It uses the saved configuration and performs the following operations:
 Update logs are written to:
 
 ```text
-$INSTALL_DIR/evidence/toolkit-update-YYYYMMDD-HHMMSS.log
+$INSTALL_DIR/evidence/kali2mac-update-YYYYMMDD-HHMMSS.log
 ```
 
 Repositories containing local changes are not pulled. The updater reports the
@@ -276,7 +285,7 @@ PIPX_HOME=$HOME/.local/share/pipx
 
 Run `install.sh` once even if most Homebrew packages are already installed. It
 will populate the safe pipx environment and then verify that an Impacket command
-actually start. Existing virtual environments under the old location are not
+actually starts. Existing virtual environments under the old location are not
 deleted automatically.
 
 Do not run `update-all.sh` before the installer has created its configuration.
