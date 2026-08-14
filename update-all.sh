@@ -3,10 +3,11 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-TOOLKIT_NAME="KALI macOS Toolkit updater"
+TOOLKIT_NAME="Kali2Mac updater"
 TOOLKIT_VERSION="1.0.0"
 
-CONFIG_FILE="$HOME/.config/kali-macos-toolkit/config.env"
+DEFAULT_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kali2mac"
+CONFIG_FILE="$DEFAULT_CONFIG_DIR/config.env"
 FULL_HOMEBREW=0
 SKIP_CASKS=0
 SKIP_WORDLISTS=0
@@ -46,7 +47,7 @@ CASKS=(
 
 usage() {
   cat <<'EOF'
-KALI macOS Toolkit updater
+Kali2Mac updater
 
 Usage:
   ./update-all.sh [options]
@@ -165,7 +166,7 @@ load_configuration() {
   : "${BIN_DIR:?BIN_DIR is missing from the configuration}"
   : "${PIPX_HOME:?PIPX_HOME is missing from the configuration}"
 
-  CONFIG_DIR=${CONFIG_DIR:-$HOME/.config/kali-macos-toolkit}
+  CONFIG_DIR="${CONFIG_DIR:-$DEFAULT_CONFIG_DIR}"
   BREW_PREFIX=${BREW_PREFIX:-$(brew --prefix)}
   PYTHON_BIN=${PYTHON_BIN:-$BREW_PREFIX/opt/python@3.12/bin/python3.12}
   GEM_BIN=${GEM_BIN:-$BREW_PREFIX/lib/ruby/gems/3.4.0/bin}
@@ -229,7 +230,7 @@ start_log() {
   local log_file
 
   mkdir -p "$log_directory"
-  log_file="$log_directory/toolkit-update-$(date '+%Y%m%d-%H%M%S').log"
+  log_file="$log_directory/kali2mac-update-$(date '+%Y%m%d-%H%M%S').log"
   exec > >(tee -a "$log_file") 2>&1
   log "Update log: $log_file"
 }
@@ -360,8 +361,15 @@ update_repository() {
     return 2
   fi
 
-  git -C "$repository" fetch --prune --tags
-  git -C "$repository" pull --ff-only
+  if ! git -C "$repository" fetch --prune --tags; then
+    warn "Fetch failed; rebuild skipped: $repository"
+    return 3
+  fi
+
+  if ! git -C "$repository" pull --ff-only; then
+    warn "Fast-forward pull failed; rebuild skipped: $repository"
+    return 3
+  fi
 }
 
 build_ligolo() {
@@ -419,11 +427,17 @@ build_kerbrute() {
 update_source_repositories() {
   section "Git repositories and Go builds"
 
-  update_repository "$INSTALL_DIR/src/ligolo-ng" || true
-  update_repository "$INSTALL_DIR/src/kerbrute" || true
+  if update_repository "$INSTALL_DIR/src/ligolo-ng"; then
+    build_ligolo
+  else
+    warn "Ligolo-ng was not rebuilt."
+  fi
 
-  build_ligolo
-  build_kerbrute
+  if update_repository "$INSTALL_DIR/src/kerbrute"; then
+    build_kerbrute
+  else
+    warn "Kerbrute was not rebuilt."
+  fi
 }
 
 latest_kali_package() {
@@ -475,7 +489,7 @@ write_wordlist_versions() {
   local temporary
 
   mkdir -p "$INSTALL_DIR/config"
-  temporary=$(mktemp "${TMPDIR:-/tmp}/kali-wordlists.XXXXXX")
+  temporary=$(mktemp "${TMPDIR:-/tmp}/kali2mac-wordlists.XXXXXX")
   {
     printf 'ROCKYOU_PACKAGE=%q\n' "$rockyou_package"
     printf 'SECLISTS_PACKAGE=%q\n' "$seclists_package"
@@ -513,7 +527,7 @@ update_wordlists() {
   [ -n "$latest_rockyou" ] || die "Could not determine the latest Kali wordlists package."
   [ -n "$latest_seclists" ] || die "Could not determine the latest Kali SecLists package."
 
-  temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/kali-wordlists.XXXXXX")
+  temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/kali2mac-wordlists.XXXXXX")
   mkdir -p "$WORDLISTS_DIR" "$WORDLISTS_DIR/custom"
 
   if [ "$latest_rockyou" != "$current_rockyou" ] || [ ! -f "$ROCKYOU_FILE" ]; then
