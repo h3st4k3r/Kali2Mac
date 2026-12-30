@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
+# Kali2Mac 1.2.0 - native macOS toolkit management.
+# No target data or credentials are required.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 
 TOOLKIT_NAME="Kali2Mac"
-TOOLKIT_VERSION="1.0.0"
+TOOLKIT_VERSION="1.2.0"
 
 DEFAULT_INSTALL_DIR="$HOME/Security"
 DEFAULT_BIN_DIR="$HOME/.local/bin"
@@ -21,6 +23,7 @@ CHECK_ONLY=0
 FORCE=0
 SKIP_CASKS=0
 SKIP_WORDLISTS=0
+WITH_WFUZZ=0
 
 BREW_PREFIX=""
 PYTHON_BIN=""
@@ -28,6 +31,7 @@ GEM_BIN=""
 WORDLISTS_DIR=""
 SECLISTS_DIR=""
 ROCKYOU_FILE=""
+ZAP_APP_PATH="$HOME/Applications/ZAP.app"
 
 FORMULAE=(
   bash grep coreutils findutils gnu-sed gnu-tar gawk make
@@ -35,12 +39,12 @@ FORMULAE=(
   sevenzip xz zstd ca-certificates openssl@3 sqlite pkgconf
   python@3.12 pipx ruby@3.4 rust go
   nmap masscan rustscan arp-scan socat mtr iperf3 bind whois
-  openvpn ntp openldap samba krb5 freerdp proxychains-ng sshuttle
+  openvpn ntp openldap samba krb5 freerdp proxychains-ng sshuttle tor
   ffuf gobuster feroxbuster nikto sqlmap nuclei httpx amass
   subfinder naabu katana testssl sslscan
   hashcat john-jumbo hydra pwntools radare2 ghidra binwalk yara exiftool
   jadx apktool semgrep trivy grype
-  aircrack-ng bettercap hcxtools
+  aircrack-ng bettercap ettercap hcxtools
 )
 
 CASKS=(
@@ -63,8 +67,9 @@ Options:
   --check              Run prerequisite checks without changing the system
   --yes                Accept installer confirmations where possible
   --force              Reinstall or refresh existing managed content
-  --skip-casks         Skip graphical applications and XQuartz
+  --skip-casks         Skip graphical applications, XQuartz and OWASP ZAP
   --skip-wordlists     Skip RockYou and Kali SecLists installation
+  --with-wfuzz         Try the optional Wfuzz installation from upstream
   -h, --help           Show this help
 
 The installer is designed for Apple Silicon and Intel macOS systems. Ligolo-ng
@@ -159,6 +164,10 @@ parse_arguments() {
         ;;
       --skip-casks)
         SKIP_CASKS=1
+        shift
+        ;;
+      --with-wfuzz)
+        WITH_WFUZZ=1
         shift
         ;;
       --skip-wordlists)
@@ -377,6 +386,18 @@ install_formulae() {
   brew install "${missing[@]}"
 }
 
+# Chisel tunnel is distinct from the LLDB package also named chisel.
+install_optional_formulae() {
+  section "Optional Homebrew tools"
+  if brew list --formula chisel-tunnel >/dev/null 2>&1; then
+    ok "chisel-tunnel is already installed."
+  elif brew list --formula chisel >/dev/null 2>&1 || brew list --formula foundry >/dev/null 2>&1; then
+    warn "chisel-tunnel conflicts with an existing formula; no packages were removed."
+  elif ! brew install chisel-tunnel; then
+    warn "Optional chisel-tunnel installation failed."
+  fi
+}
+
 cask_app_path() {
   case "$1" in
     android-platform-tools) printf '%s\n' "" ;;
@@ -415,6 +436,121 @@ install_casks() {
   done
 }
 
+write_zap_command() {
+  local zap_script="$ZAP_APP_PATH/Contents/Java/zap.sh"
+  local wrapper
+
+  [ -x "$zap_script" ] || die "The OWASP ZAP command was not found at $zap_script"
+  wrapper=$(mktemp "${TMPDIR:-/tmp}/kali2mac-zap.XXXXXX")
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$zap_script" > "$wrapper"
+  chmod 0755 "$wrapper"
+  mv "$wrapper" "$BIN_DIR/zap"
+}
+
+install_zap_release() (
+  local api_url="https://api.github.com/repos/zaproxy/zaproxy/releases/latest"
+  local release_json
+  local version
+  local architecture_suffix
+  local asset_name
+  local download_url
+  local expected_sha256
+  local actual_sha256
+  local temporary_root
+  local disk_image
+  local mount_point
+  local mounted=0
+
+  release_json=$(curl -fsSL --retry 3 "$api_url")
+  version=$(jq -er '.tag_name | ltrimstr("v")' <<< "$release_json")
+
+  case "$(uname -m)" in
+    arm64) architecture_suffix="_aarch64" ;;
+    x86_64) architecture_suffix="" ;;
+    *) die "Unsupported architecture for OWASP ZAP: $(uname -m)" ;;
+  esac
+
+  asset_name="ZAP_${version}${architecture_suffix}.dmg"
+  download_url=$(jq -er --arg name "$asset_name" \
+    '.assets[] | select(.name == $name) | .browser_download_url' \
+    <<< "$release_json")
+  expected_sha256=$(jq -er --arg name "$asset_name" \
+    '.assets[] | select(.name == $name) | .digest
+     | select(startswith("sha256:")) | sub("^sha256:"; "")' \
+    <<< "$release_json")
+
+  temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/kali2mac-zap.XXXXXX")
+  disk_image="$temporary_root/$asset_name"
+  mount_point="$temporary_root/mount"
+  mkdir -p "$mount_point"
+
+  cleanup_zap_install() {
+    if [ "$mounted" -eq 1 ]; then
+      hdiutil detach "$mount_point" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$temporary_root"
+  }
+  trap cleanup_zap_install EXIT
+
+  curl -fL --retry 3 "$download_url" -o "$disk_image"
+  actual_sha256=$(shasum -a 256 "$disk_image" | awk '{print $1}')
+  [ "$actual_sha256" = "$expected_sha256" ] \
+    || die "OWASP ZAP checksum verification failed."
+
+  hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" \
+    "$disk_image" >/dev/null
+  mounted=1
+  [ -d "$mount_point/ZAP.app" ] || die "ZAP.app was not found in $asset_name"
+
+  case "$ZAP_APP_PATH" in
+    "$HOME/Applications/ZAP.app") ;;
+    *) die "Refusing to replace an unexpected OWASP ZAP path: $ZAP_APP_PATH" ;;
+  esac
+
+  mkdir -p "$HOME/Applications" "$INSTALL_DIR/config"
+  # Stage before replacing the existing application; restore on rename failure.
+  local staged backup
+  staged=$(mktemp -d "$HOME/Applications/.kali2mac-zap.XXXXXX")
+  backup="$staged/previous.app"
+  if ! /usr/bin/ditto "$mount_point/ZAP.app" "$staged/new.app"; then
+    rm -rf "$staged"
+    die "Unable to stage OWASP ZAP; existing installation was not changed."
+  fi
+  if [ -e "$ZAP_APP_PATH" ]; then
+    if ! mv "$ZAP_APP_PATH" "$backup"; then
+      rm -rf "$staged"
+      die "Unable to move the existing OWASP ZAP application."
+    fi
+  fi
+  if ! mv "$staged/new.app" "$ZAP_APP_PATH"; then
+    if [ -e "$backup" ]; then
+      mv "$backup" "$ZAP_APP_PATH" || die "Restore the application manually from $backup."
+    fi
+    rm -rf "$staged"
+    die "Unable to replace OWASP ZAP."
+  fi
+  rm -rf "$staged"
+  printf '%s\n' "$version" > "$INSTALL_DIR/config/zap.version"
+  write_zap_command
+  ok "OWASP ZAP $version installed at $ZAP_APP_PATH"
+)
+
+install_zap() {
+  if [ "$SKIP_CASKS" -eq 1 ]; then
+    warn "OWASP ZAP installation was skipped."
+    return
+  fi
+
+  section "OWASP ZAP"
+  if [ -d "$ZAP_APP_PATH" ] && [ "$FORCE" -eq 0 ]; then
+    write_zap_command
+    ok "OWASP ZAP is already installed at $ZAP_APP_PATH"
+    return
+  fi
+
+  install_zap_release
+}
+
 create_directories() {
   section "Directory layout"
   mkdir -p \
@@ -428,6 +564,7 @@ create_directories() {
     "$INSTALL_DIR/evidence" \
     "$INSTALL_DIR/tools/windows" \
     "$INSTALL_DIR/tools/powershell" \
+    "$INSTALL_DIR/tools/pivoting" \
     "$CONFIG_DIR" \
     "$PIPX_HOME" \
     "$HOME/.local/share/man"
@@ -490,6 +627,20 @@ install_python_tools() {
   pipx_install_package wafw00f wafw00f
   pipx_install_package uploadserver uploadserver
   pipx_install_package name-that-hash name-that-hash
+}
+
+# Wfuzz's published PyPI metadata is incompatible with recent pip releases.
+# Use the upstream source and keep the legacy setuptools requirement isolated.
+install_optional_wfuzz() {
+  [ "$WITH_WFUZZ" -eq 1 ] || return 0
+  section "Optional Wfuzz"
+  if pipx_install_package wfuzz "git+https://github.com/xmendez/wfuzz.git" &&
+     pipx inject --force wfuzz 'setuptools<81' &&
+     "$BIN_DIR/wfuzz" --version >/dev/null 2>&1; then
+    ok "Wfuzz startup check passed."
+  else
+    warn "Optional Wfuzz installation or startup check failed."
+  fi
 }
 
 install_evil_winrm() {
@@ -727,6 +878,9 @@ create_compatibility_commands() {
   ln -sfn "$BIN_DIR/GetNPUsers.py" "$BIN_DIR/impacket-GetNPUsers"
   ln -sfn "$BIN_DIR/GetUserSPNs.py" "$BIN_DIR/impacket-GetUserSPNs"
   ln -sfn "$BIN_DIR/secretsdump.py" "$BIN_DIR/impacket-secretsdump"
+  if [ -e "$BIN_DIR/ntlmrelayx.py" ]; then
+    ln -sfn "$BIN_DIR/ntlmrelayx.py" "$BIN_DIR/impacket-ntlmrelayx"
+  fi
 }
 
 write_config() {
@@ -748,6 +902,7 @@ write_config() {
     printf 'WORDLISTS_DIR=%q\n' "$WORDLISTS_DIR"
     printf 'SECLISTS_DIR=%q\n' "$SECLISTS_DIR"
     printf 'ROCKYOU_FILE=%q\n' "$ROCKYOU_FILE"
+    printf 'ZAP_APP_PATH=%q\n' "$ZAP_APP_PATH"
   } > "$temporary"
   mv "$temporary" "$config_file"
   chmod 0600 "$config_file"
@@ -782,6 +937,7 @@ write_shell_profile() {
     printf 'export WORDLISTS=%q\n' "$WORDLISTS_DIR"
     printf 'export ROCKYOU=%q\n' "$ROCKYOU_FILE"
     printf 'export SECLISTS=%q\n' "$SECLISTS_DIR"
+    printf 'export ZAP_APP=%q\n' "$ZAP_APP_PATH"
     printf '%s\n' 'export PATH="$KALI_BIN_DIR:$KALI_GEM_BIN:$KALI_BREW_PREFIX/opt/ruby@3.4/bin:$KALI_BREW_PREFIX/opt/rust/bin:$KALI_BREW_PREFIX/opt/git/bin:$KALI_BREW_PREFIX/opt/curl/bin:$KALI_BREW_PREFIX/opt/grep/libexec/gnubin:$KALI_BREW_PREFIX/opt/coreutils/libexec/gnubin:$KALI_BREW_PREFIX/opt/findutils/libexec/gnubin:$KALI_BREW_PREFIX/opt/gawk/libexec/gnubin:$KALI_BREW_PREFIX/opt/gnu-sed/libexec/gnubin:$KALI_BREW_PREFIX/opt/gnu-tar/libexec/gnubin:$KALI_BREW_PREFIX/opt/make/libexec/gnubin:$KALI_BREW_PREFIX/opt/openldap/bin:$KALI_BREW_PREFIX/opt/krb5/bin:$KALI_BREW_PREFIX/opt/openssl@3/bin:$KALI_BREW_PREFIX/opt/sqlite/bin:$KALI_BREW_PREFIX/opt/bind/bin:$KALI_BREW_PREFIX/opt/bind/sbin:$KALI_BREW_PREFIX/opt/whois/bin:$KALI_BREW_PREFIX/bin:$KALI_BREW_PREFIX/sbin:$HOME/go/bin:$PATH"'
     printf '%s\n' "$marker_end"
   } >> "$temporary"
@@ -808,11 +964,16 @@ final_verification() {
     grep egrep ggrep git curl jq
     nmap masscan rustscan ffuf gobuster feroxbuster sqlmap nuclei httpx
     hashcat john zip2john pfx2john
-    openvpn ntpdate smbclient rpcclient ldapsearch ldapmodify kinit
-    nxc certipy impacket-GetNPUsers impacket-GetUserSPNs impacket-secretsdump
+    openvpn ntpdate smbclient rpcclient ldapsearch ldapmodify kinit tor
+    bettercap ettercap
+    nxc certipy impacket-GetNPUsers impacket-GetUserSPNs impacket-secretsdump impacket-ntlmrelayx
     bloodhound-ce-python bloodhound-python ldapdomaindump bloodyAD pypykatz
     enum4linux-ng wafw00f evil-winrm kerbrute ligolo-proxy ligolo-agent
   )
+
+  if [ "$SKIP_CASKS" -eq 0 ]; then
+    commands[${#commands[@]}]=zap
+  fi
 
   section "Final verification"
   hash -r
@@ -826,7 +987,8 @@ final_verification() {
   for command_name in \
     impacket-GetNPUsers \
     impacket-GetUserSPNs \
-    impacket-secretsdump
+    impacket-secretsdump \
+    impacket-ntlmrelayx
   do
     if ! "$BIN_DIR/$command_name" -h >/dev/null 2>&1; then
       warn "$command_name exists but its execution smoke test failed."
@@ -845,6 +1007,14 @@ final_verification() {
     [ -f "$ROCKYOU_FILE" ] || failures=$((failures + 1))
     [ -d "$SECLISTS_DIR/Usernames" ] || failures=$((failures + 1))
     [ -d "$SECLISTS_DIR/Passwords" ] || failures=$((failures + 1))
+  fi
+
+  # Check the crypto dependency in Impacket's own isolated Python environment.
+  if ! "$PIPX_HOME/venvs/impacket/bin/python" -c 'from Cryptodome.Hash import MD4; assert MD4.new(b"abc").hexdigest() == "a448017aaf21d8525fc10ae87aa6729d"' >/dev/null 2>&1; then
+    warn "Impacket MD4 dependency check failed; repair the isolated pipx environment."
+    failures=$((failures + 1))
+  else
+    ok "Impacket MD4 dependency check passed."
   fi
 
   if [ "$failures" -gt 0 ]; then
@@ -869,6 +1039,9 @@ main() {
     fi
   fi
 
+  [ "$(uname -s)" = Darwin ] || die "This installer only supports macOS."
+  [ "$(id -u)" -ne 0 ] || die "Run as a normal user, not with sudo."
+  case "$PIPX_HOME" in *[[:space:]]*) die "PIPX_HOME must not contain whitespace." ;; esac
   ensure_command_line_tools
   check_prerequisites || die "Resolve the failed prerequisite checks and retry."
   confirm "Continue with the full toolkit installation?" || die "Installation cancelled."
@@ -876,10 +1049,13 @@ main() {
   ensure_homebrew
   create_directories
   install_formulae
+  install_optional_formulae
   configure_runtime_environment
   git lfs install
   install_casks
+  install_zap
   install_python_tools
+  install_optional_wfuzz
   install_evil_winrm
   build_ligolo
   build_kerbrute
