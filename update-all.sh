@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
+# Kali2Mac 1.2.0 - native macOS toolkit management.
+# No target data or credentials are required.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 
 TOOLKIT_NAME="Kali2Mac updater"
-TOOLKIT_VERSION="1.0.0"
+TOOLKIT_VERSION="1.2.0"
 
 DEFAULT_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kali2mac"
 CONFIG_FILE="$DEFAULT_CONFIG_DIR/config.env"
@@ -23,6 +25,7 @@ GEM_BIN=""
 WORDLISTS_DIR=""
 SECLISTS_DIR=""
 ROCKYOU_FILE=""
+ZAP_APP_PATH=""
 
 FORMULAE=(
   bash grep coreutils findutils gnu-sed gnu-tar gawk make
@@ -30,12 +33,12 @@ FORMULAE=(
   sevenzip xz zstd ca-certificates openssl@3 sqlite pkgconf
   python@3.12 pipx ruby@3.4 rust go
   nmap masscan rustscan arp-scan socat mtr iperf3 bind whois
-  openvpn ntp openldap samba krb5 freerdp proxychains-ng sshuttle
+  openvpn ntp openldap samba krb5 freerdp proxychains-ng sshuttle tor
   ffuf gobuster feroxbuster nikto sqlmap nuclei httpx amass
   subfinder naabu katana testssl sslscan
   hashcat john-jumbo hydra pwntools radare2 ghidra binwalk yara exiftool
   jadx apktool semgrep trivy grype
-  aircrack-ng bettercap hcxtools
+  aircrack-ng bettercap ettercap hcxtools chisel-tunnel
 )
 
 CASKS=(
@@ -55,7 +58,7 @@ Usage:
 Options:
   --config PATH        Use a non-default toolkit configuration file
   --full-homebrew      Upgrade every Homebrew formula and cask on the Mac
-  --skip-casks         Do not upgrade graphical Homebrew applications
+  --skip-casks         Do not upgrade graphical applications or OWASP ZAP
   --skip-wordlists     Do not check Kali wordlist packages for updates
   --yes                Skip the initial confirmation
   -h, --help           Show this help
@@ -173,6 +176,7 @@ load_configuration() {
   WORDLISTS_DIR=${WORDLISTS_DIR:-$INSTALL_DIR/wordlists}
   SECLISTS_DIR=${SECLISTS_DIR:-$WORDLISTS_DIR/SecLists}
   ROCKYOU_FILE=${ROCKYOU_FILE:-$WORDLISTS_DIR/rockyou.txt}
+  ZAP_APP_PATH=${ZAP_APP_PATH:-$HOME/Applications/ZAP.app}
 
   case "$PIPX_HOME" in
     *[[:space:]]*)
@@ -239,6 +243,7 @@ check_environment() {
   local brew_path=""
 
   [ "$(uname -s)" = "Darwin" ] || die "This updater only supports macOS."
+  [ "$(id -u)" -ne 0 ] || die "Run as a normal user, not with sudo."
 
   if command -v brew >/dev/null 2>&1; then
     brew_path=$(command -v brew)
@@ -304,6 +309,129 @@ upgrade_homebrew() {
   fi
 }
 
+write_zap_command() {
+  local zap_script="$ZAP_APP_PATH/Contents/Java/zap.sh"
+  local wrapper
+
+  [ -x "$zap_script" ] || die "The OWASP ZAP command was not found at $zap_script"
+  wrapper=$(mktemp "${TMPDIR:-/tmp}/kali2mac-zap.XXXXXX")
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$zap_script" > "$wrapper"
+  chmod 0755 "$wrapper"
+  mv "$wrapper" "$BIN_DIR/zap"
+}
+
+update_zap() (
+  local api_url="https://api.github.com/repos/zaproxy/zaproxy/releases/latest"
+  local release_json
+  local version
+  local current_version=""
+  local architecture_suffix
+  local asset_name
+  local download_url
+  local expected_sha256
+  local actual_sha256
+  local temporary_root
+  local disk_image
+  local mount_point
+  local mounted=0
+
+  if [ "$SKIP_CASKS" -eq 1 ]; then
+    warn "OWASP ZAP update was skipped."
+    return
+  fi
+
+  section "OWASP ZAP"
+  if [ ! -d "$ZAP_APP_PATH" ]; then
+    warn "OWASP ZAP is not installed at $ZAP_APP_PATH. Run install.sh to add it."
+    return
+  fi
+
+  release_json=$(curl -fsSL --retry 3 "$api_url")
+  version=$(jq -er '.tag_name | ltrimstr("v")' <<< "$release_json")
+  if [ -f "$INSTALL_DIR/config/zap.version" ]; then
+    current_version=$(< "$INSTALL_DIR/config/zap.version")
+  elif [ -f "$ZAP_APP_PATH/Contents/Info.plist" ]; then
+    current_version=$(/usr/libexec/PlistBuddy \
+      -c 'Print :CFBundleShortVersionString' \
+      "$ZAP_APP_PATH/Contents/Info.plist" 2>/dev/null || true)
+  fi
+
+  if [ "$current_version" = "$version" ]; then
+    write_zap_command
+    ok "OWASP ZAP $version is current."
+    return
+  fi
+
+  case "$(uname -m)" in
+    arm64) architecture_suffix="_aarch64" ;;
+    x86_64) architecture_suffix="" ;;
+    *) die "Unsupported architecture for OWASP ZAP: $(uname -m)" ;;
+  esac
+
+  asset_name="ZAP_${version}${architecture_suffix}.dmg"
+  download_url=$(jq -er --arg name "$asset_name" \
+    '.assets[] | select(.name == $name) | .browser_download_url' \
+    <<< "$release_json")
+  expected_sha256=$(jq -er --arg name "$asset_name" \
+    '.assets[] | select(.name == $name) | .digest
+     | select(startswith("sha256:")) | sub("^sha256:"; "")' \
+    <<< "$release_json")
+
+  temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/kali2mac-zap.XXXXXX")
+  disk_image="$temporary_root/$asset_name"
+  mount_point="$temporary_root/mount"
+  mkdir -p "$mount_point"
+
+  cleanup_zap_update() {
+    if [ "$mounted" -eq 1 ]; then
+      hdiutil detach "$mount_point" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$temporary_root"
+  }
+  trap cleanup_zap_update EXIT
+
+  curl -fL --retry 3 "$download_url" -o "$disk_image"
+  actual_sha256=$(shasum -a 256 "$disk_image" | awk '{print $1}')
+  [ "$actual_sha256" = "$expected_sha256" ] \
+    || die "OWASP ZAP checksum verification failed."
+
+  hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" \
+    "$disk_image" >/dev/null
+  mounted=1
+  [ -d "$mount_point/ZAP.app" ] || die "ZAP.app was not found in $asset_name"
+
+  case "$ZAP_APP_PATH" in
+    "$HOME/Applications/ZAP.app") ;;
+    *) die "Refusing to replace an unexpected OWASP ZAP path: $ZAP_APP_PATH" ;;
+  esac
+
+  # Stage before replacing the existing application; restore on rename failure.
+  local staged backup
+  staged=$(mktemp -d "$HOME/Applications/.kali2mac-zap.XXXXXX")
+  backup="$staged/previous.app"
+  if ! /usr/bin/ditto "$mount_point/ZAP.app" "$staged/new.app"; then
+    rm -rf "$staged"
+    die "Unable to stage OWASP ZAP; existing installation was not changed."
+  fi
+  if [ -e "$ZAP_APP_PATH" ]; then
+    if ! mv "$ZAP_APP_PATH" "$backup"; then
+      rm -rf "$staged"
+      die "Unable to move the existing OWASP ZAP application."
+    fi
+  fi
+  if ! mv "$staged/new.app" "$ZAP_APP_PATH"; then
+    if [ -e "$backup" ]; then
+      mv "$backup" "$ZAP_APP_PATH" || die "Restore the application manually from $backup."
+    fi
+    rm -rf "$staged"
+    die "Unable to replace OWASP ZAP."
+  fi
+  rm -rf "$staged"
+  printf '%s\n' "$version" > "$INSTALL_DIR/config/zap.version"
+  write_zap_command
+  ok "OWASP ZAP updated to $version."
+)
+
 pipx_package_installed() {
   pipx list --json 2>/dev/null | jq -e --arg package "$1" '.venvs[$package] != null' >/dev/null 2>&1
 }
@@ -329,6 +457,11 @@ upgrade_python_tools() {
   fi
   if pipx_package_installed enum4linux-ng; then
     pipx reinstall enum4linux-ng
+  fi
+  if pipx_package_installed wfuzz; then
+    if ! pipx inject --force wfuzz 'setuptools<81' || ! "$BIN_DIR/wfuzz" --version >/dev/null 2>&1; then
+      warn "Optional Wfuzz startup check failed."
+    fi
   fi
 }
 
@@ -586,6 +719,9 @@ refresh_compatibility_commands() {
   if [ -e "$BIN_DIR/secretsdump.py" ]; then
     ln -sfn "$BIN_DIR/secretsdump.py" "$BIN_DIR/impacket-secretsdump"
   fi
+  if [ -e "$BIN_DIR/ntlmrelayx.py" ]; then
+    ln -sfn "$BIN_DIR/ntlmrelayx.py" "$BIN_DIR/impacket-ntlmrelayx"
+  fi
 }
 
 update_tool_data() {
@@ -615,11 +751,16 @@ final_verification() {
     grep egrep ggrep git curl jq
     nmap masscan rustscan ffuf gobuster feroxbuster sqlmap nuclei httpx
     hashcat john zip2john pfx2john
-    openvpn ntpdate smbclient rpcclient ldapsearch ldapmodify kinit
-    nxc certipy impacket-GetNPUsers impacket-GetUserSPNs impacket-secretsdump
+    openvpn ntpdate smbclient rpcclient ldapsearch ldapmodify kinit tor
+    bettercap ettercap
+    nxc certipy impacket-GetNPUsers impacket-GetUserSPNs impacket-secretsdump impacket-ntlmrelayx
     bloodhound-ce-python bloodhound-python ldapdomaindump bloodyAD pypykatz
     enum4linux-ng wafw00f evil-winrm kerbrute ligolo-proxy ligolo-agent
   )
+
+  if [ "$SKIP_CASKS" -eq 0 ] && [ -d "$ZAP_APP_PATH" ]; then
+    commands[${#commands[@]}]=zap
+  fi
 
   section "Verification"
   hash -r
@@ -632,7 +773,8 @@ final_verification() {
   for command_name in \
     impacket-GetNPUsers \
     impacket-GetUserSPNs \
-    impacket-secretsdump
+    impacket-secretsdump \
+    impacket-ntlmrelayx
   do
     if command -v "$command_name" >/dev/null 2>&1 \
       && ! "$command_name" -h >/dev/null 2>&1; then
@@ -640,6 +782,14 @@ final_verification() {
       failures=$((failures + 1))
     fi
   done
+
+  # Check the crypto dependency in Impacket's own isolated Python environment.
+  if ! "$PIPX_HOME/venvs/impacket/bin/python" -c 'from Cryptodome.Hash import MD4; assert MD4.new(b"abc").hexdigest() == "a448017aaf21d8525fc10ae87aa6729d"' >/dev/null 2>&1; then
+    warn "Impacket MD4 dependency check failed; repair the isolated pipx environment."
+    failures=$((failures + 1))
+  else
+    ok "Impacket MD4 dependency check passed."
+  fi
 
   if [ "$failures" -gt 0 ]; then
     warn "Update verification completed with $failures failure(s)."
@@ -656,6 +806,7 @@ main() {
   check_environment
   load_configuration
   configure_runtime_environment
+  mkdir -p "$INSTALL_DIR/tools/pivoting"
   start_log
 
   printf '[INFO] Installation root: %s\n' "$INSTALL_DIR"
@@ -664,6 +815,7 @@ main() {
 
   upgrade_homebrew
   configure_runtime_environment
+  update_zap
   upgrade_python_tools
   upgrade_evil_winrm
   update_source_repositories
